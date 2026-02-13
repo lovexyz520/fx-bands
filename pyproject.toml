@@ -1,0 +1,13 @@
+[project]
+name = "fx-bands"
+version = "1.0.0"
+description = "FX monthly band trading decision tool with backtesting"
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = [
+    "streamlit",
+    "yfinance",
+    "pandas",
+    "numpy",
+    "plotly",
+]
