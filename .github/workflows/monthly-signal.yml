@@ -1,0 +1,58 @@
+# 每月 1 日 01:00 UTC（09:00 台北）檢查 FX 買賣帶訊號；
+# 若為 BUY / SELL 則自動開 issue 通知（免設定任何 secrets）。
+# 參數可用 repo Variables（Settings → Secrets and variables → Actions → Variables）
+# 覆蓋，例如 FX_TICKER、FX_LOW_PCT；未設定時使用 scripts/monthly_signal.py 內預設值。
+
+name: monthly-signal
+
+on:
+  schedule:
+    - cron: "0 1 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install numpy pandas yfinance
+
+      - name: Compute monthly signal
+        id: sig
+        env:
+          FX_TICKER: ${{ vars.FX_TICKER }}
+          FX_START: ${{ vars.FX_START }}
+          FX_LOOKBACK_YEARS: ${{ vars.FX_LOOKBACK_YEARS }}
+          FX_LOW_PCT: ${{ vars.FX_LOW_PCT }}
+          FX_HIGH_PCT: ${{ vars.FX_HIGH_PCT }}
+          FX_HYSTERESIS_PCT: ${{ vars.FX_HYSTERESIS_PCT }}
+          FX_COOLDOWN_MONTHS: ${{ vars.FX_COOLDOWN_MONTHS }}
+          FX_COST_BPS: ${{ vars.FX_COST_BPS }}
+          FX_BASE_AMOUNT: ${{ vars.FX_BASE_AMOUNT }}
+          FX_SCALE_STEP_PCT: ${{ vars.FX_SCALE_STEP_PCT }}
+          FX_MAX_AMOUNT: ${{ vars.FX_MAX_AMOUNT }}
+          FX_LOCAL_RATE_PCT: ${{ vars.FX_LOCAL_RATE_PCT }}
+          FX_RATE_PCT: ${{ vars.FX_RATE_PCT }}
+        run: python scripts/monthly_signal.py
+
+      - name: Open issue on BUY / SELL
+        if: steps.sig.outputs.signal == 'BUY' || steps.sig.outputs.signal == 'SELL'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNAL: ${{ steps.sig.outputs.signal }}
+          SUMMARY: ${{ steps.sig.outputs.summary }}
+        run: |
+          gh issue create \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "[FX 訊號] $SIGNAL — $(date +%Y-%m)" \
+            --body "$SUMMARY"

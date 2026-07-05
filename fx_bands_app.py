@@ -1,100 +1,18 @@
 from __future__ import annotations
 
-# fx-bands v1.0.0 — 外匯月頻「買賣帶」回測與決策工具
-# 執行：uv run streamlit run fx_bands_app.py
+# fx-bands v1.2.0 — 外匯月頻「買賣帶」回測與決策工具（UI 層）
+# 核心邏輯在 fx_core.py；執行：uv run streamlit run fx_bands_app.py
 
 import numpy as np
 import pandas as pd
-import yfinance as yf
 import streamlit as st
 import plotly.graph_objects as go
 from datetime import date, datetime
 
+import fx_core as core
+from fx_core import CURRENCY_PRESETS, PRESETS
+
 _NOW = datetime.now()
-
-# ── 幣別預設 ──────────────────────────────────────────────
-
-CURRENCY_PRESETS: dict[str, dict] = {
-    "USD/TWD (美元/台幣)": {
-        "ticker": "TWD=X",
-        "label": "TWD / 1 USD",
-        "fixed_buy_default": 31.0,
-        "fixed_sell_default": 33.5,
-    },
-    "EUR/USD (歐元/美元)": {
-        "ticker": "EURUSD=X",
-        "label": "USD / 1 EUR",
-        "fixed_buy_default": 1.05,
-        "fixed_sell_default": 1.15,
-    },
-    "GBP/USD (英鎊/美元)": {
-        "ticker": "GBPUSD=X",
-        "label": "USD / 1 GBP",
-        "fixed_buy_default": 1.22,
-        "fixed_sell_default": 1.32,
-    },
-    "USD/JPY (美元/日圓)": {
-        "ticker": "JPY=X",
-        "label": "JPY / 1 USD",
-        "fixed_buy_default": 140.0,
-        "fixed_sell_default": 155.0,
-    },
-    "AUD/USD (澳幣/美元)": {
-        "ticker": "AUDUSD=X",
-        "label": "USD / 1 AUD",
-        "fixed_buy_default": 0.62,
-        "fixed_sell_default": 0.70,
-    },
-    "USD/CNY (美元/人民幣)": {
-        "ticker": "CNY=X",
-        "label": "CNY / 1 USD",
-        "fixed_buy_default": 7.0,
-        "fixed_sell_default": 7.4,
-    },
-    "自訂": {
-        "ticker": "",
-        "label": "",
-        "fixed_buy_default": 1.0,
-        "fixed_sell_default": 2.0,
-    },
-}
-
-# ── 策略預設 ──────────────────────────────────────────────
-
-PRESETS = {
-    "自訂": {},
-    "保守型": {
-        "mode": "分位數(滾動)",
-        "lookback_years": 10,
-        "low_pct": 0.15,
-        "high_pct": 0.85,
-        "hysteresis": 0.5,
-        "cooldown_months": 3,
-        "base_buy_amount": 1000,
-        "max_monthly_amount": 2000,
-    },
-    "積極型": {
-        "mode": "Bollinger(月線)",
-        "boll_win": 48,
-        "boll_k": 1.0,
-        "hysteresis": 0.2,
-        "cooldown_months": 1,
-        "base_buy_amount": 2000,
-        "max_monthly_amount": 8000,
-    },
-    "平衡型": {
-        "mode": "分位數(滾動)",
-        "lookback_years": 10,
-        "low_pct": 0.20,
-        "high_pct": 0.80,
-        "hysteresis": 0.3,
-        "cooldown_months": 2,
-        "base_buy_amount": 1500,
-        "max_monthly_amount": 4000,
-    },
-}
-
-# ── Helpers ───────────────────────────────────────────────
 
 st.set_page_config(page_title="FX 月頻買賣帶決策", page_icon="💵", layout="wide")
 
@@ -142,13 +60,28 @@ if _page == "📖 使用說明":
     st.markdown("""
 | 參數 | 說明 |
 |------|------|
-| **遲滯 (Hysteresis)** | 將買入門檻往下推、賣出門檻往上推一個緩衝值。避免價格在門檻附近反覆震盪時頻繁切換訊號。值越大越不容易觸發 |
+| **遲滯 % (Hysteresis)** | 以門檻的百分比把買入門檻往下推、賣出門檻往上推。例如 1% 表示價格要比買入門檻再低 1% 才觸發。百分比制在不同幣別（台幣 31、歐元 1.08、日圓 150）下意義一致。值越大越不容易觸發 |
 | **冷卻期(月)** | 每次交易後強制等待 N 個月才允許下一次交易。防止短期內密集進出 |
-| **交易成本 (bps)** | 模擬每次買賣的手續費與價差，以基點 (basis points) 表示。10 bps = 0.1%，買入時多付、賣出時少收 |
+| **買賣點差 (bps)** | 銀行買價與賣價的差距，以基點表示，買賣各負擔一半。例：20 bps 點差 = 買入多付 0.1%、賣出少收 0.1% |
+| **單邊手續費 (bps)** | 每次買或賣額外收取的費用。實際單邊成本 = 手續費 + 點差 ÷ 2 |
 """)
 
     st.markdown("---")
-    st.header("三、金額與分級")
+    st.header("三、利差（Carry）")
+
+    st.markdown("""
+持有外幣通常有存款利息，留在本幣也有利息，兩者的差距（利差）對長期報酬影響很大：
+
+| 參數 | 說明 |
+|------|------|
+| **本幣現金年利率 %** | 帳戶中的本幣現金（賣出所得）按此利率每月複利 |
+| **外幣存款年利率 %** | 持有的外幣部位按此利率每月複利（利息滾入單位數） |
+
+例如 2023–2024 年美元定存約 5%、台幣約 1.5%，3.5% 的利差長期持有影響可觀。預設皆為 0（不計息）。
+""")
+
+    st.markdown("---")
+    st.header("四、金額與分級")
 
     st.markdown("""
 觸發買入或賣出時，交易金額依「偏離門檻的程度」分級放大：
@@ -156,37 +89,38 @@ if _page == "📖 使用說明":
 | 參數 | 說明 |
 |------|------|
 | **基準每月金額** | 觸發訊號時的最低交易金額 |
-| **分級步距** | 價格每超過門檻多少元，金額就多乘一倍。步距越小加碼越快，越大加碼越慢 |
+| **分級步距 %** | 價格每偏離門檻多少 %，金額就多乘一倍。步距越小加碼越快，越大加碼越慢 |
 | **單月金額上限** | 不管偏離多遠，單月最多交易這個金額，封頂保護 |
 """)
 
     st.markdown("""
-**範例**（基準 1,000、步距 0.5、上限 5,000）：
+**範例**（基準 1,000、步距 1%、上限 5,000）：
 
 | 偏離門檻 | 倍數 | 實際金額 |
 |----------|------|----------|
-| 0.3 元 | 1× | 1,000 |
-| 0.5 元 | 2× | 2,000 |
-| 1.0 元 | 3× | 3,000 |
-| 2.5 元 | 6× | 5,000（觸及上限） |
+| 0.5% | 1× | 1,000 |
+| 1.2% | 2× | 2,000 |
+| 2.5% | 3× | 3,000 |
+| 6.0% | 7×（觸及上限） | 5,000 |
 """)
 
     st.markdown("---")
-    st.header("四、績效指標")
+    st.header("五、績效指標")
 
     st.markdown("""
 | 指標 | 說明 |
 |------|------|
-| **總報酬率** | (最終權益 ÷ 累計投入 − 1) × 100% |
-| **年化報酬** | 總報酬率換算成每年的複合成長率 |
-| **最大回撤** | 從歷史高點到最低點的最大跌幅，衡量最壞情況的虧損幅度 |
-| **Sharpe Ratio** | (月均超額報酬 ÷ 月報酬標準差) × √12。衡量每承擔一單位風險可獲得的報酬，越高越好 |
+| **權益** | 帳戶現金（賣出所得）+ 持倉市值。買入優先動用帳戶現金，不足的部分才計為「外部投入」 |
+| **總報酬率** | (最終權益 ÷ 累計外部投入 − 1) × 100% |
+| **年化報酬** | 總報酬率換算成每年的複合成長率（自首次投入起算） |
+| **最大回撤** | 以「權益 ÷ 累計投入」的淨值比計算高點回落幅度，排除投入金流造成的假性波動 |
+| **Sharpe Ratio** | (月均超額報酬 ÷ 月報酬標準差) × √12。月報酬已先扣除當月外部投入（現金流調整）。越高越好 |
 | **Sortino Ratio** | 與 Sharpe 類似，但只計算下行波動（虧損），對正向波動不扣分。越高越好 |
-| **DCA 對比** | 將策略的總投入金額平均分配到每月（定期定額），比較兩者的最終權益差異 |
+| **DCA 對比** | 事後將策略的累計投入平均分配到每月定期定額買入（同樣計外幣利息），比較最終權益。含前視偏差，僅供對照 |
 """)
 
     st.markdown("---")
-    st.header("五、風險等級")
+    st.header("六、風險等級")
 
     st.markdown("""
 系統根據參數組合自動評估風險：
@@ -195,7 +129,7 @@ if _page == "📖 使用說明":
 |------|----------|
 | 單月金額上限 > 3,000 | +2 |
 | 冷卻期 < 2 個月 | +1 |
-| 遲滯 < 0.2 | +1 |
+| 遲滯 < 0.5% | +1 |
 | 使用固定門檻模式 | +1 |
 
 - 🟢 **低風險**（0-1 分）：保守策略，適合長期持有
@@ -204,7 +138,7 @@ if _page == "📖 使用說明":
 """)
 
     st.markdown("---")
-    st.header("六、快速配置方案")
+    st.header("七、快速配置方案")
 
     st.markdown("""
 | 方案 | 模式 | 特色 |
@@ -217,371 +151,47 @@ if _page == "📖 使用說明":
 """)
 
     st.markdown("---")
+    st.header("八、樣本外驗證（Walk-Forward）")
+
+    st.markdown("""
+把歷史切成「訓練段」與「測試段」兩部分：
+
+1. 在**訓練段**用網格搜索挑出總報酬率最高的分位數參數
+2. 拿這組參數到**測試段**（訓練時完全沒看過的資料）驗證
+3. 同時把你目前使用的參數也在兩段各跑一次，方便對照
+
+**判讀**：若訓練段表現很好、測試段大幅退化，代表參數是「貼合歷史」而非「真的穩健」，
+不宜直接照抄網格挑出的最佳參數；應選擇兩段表現皆穩定的參數區域。
+""")
+
+    st.markdown("---")
     st.caption("⚠️ 本工具僅供研究與教育用途，非投資建議。歷史績效不代表未來表現。")
     st.stop()
 
-# ── Helpers ──────────────────────────────────────────────
+# ── UI 層 helpers ────────────────────────────────────────
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_price(ticker: str, start: str) -> pd.DataFrame:
-    """下載價格資料，帶 1 小時快取"""
+def load_price_cached(ticker: str, start: str) -> pd.DataFrame:
+    """下載價格資料，帶 1 小時快取（核心邏輯在 fx_core.load_price）"""
     try:
-        df = yf.download(ticker, start=start, auto_adjust=True, progress=False)
-        if df.empty:
-            return pd.DataFrame()
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        return df[["Open", "High", "Low", "Close"]].dropna()
+        return core.load_price(ticker, start)
     except Exception as e:
         st.error(f"資料下載失敗: {e}")
         return pd.DataFrame()
 
 
-def to_monthly(df: pd.DataFrame, method: str = "last") -> pd.DataFrame:
-    """將日線轉為月頻"""
-    if method == "mean":
-        m = df.resample("ME").mean(numeric_only=True)
-    else:
-        m = df.resample("ME").last()
-    if isinstance(m.columns, pd.MultiIndex):
-        m.columns = m.columns.get_level_values(0)
-    return m.dropna()
+qp = st.query_params
 
 
-def rolling_percentile(series: pd.Series, lookback: int, q: float) -> pd.Series:
-    """計算滾動分位數"""
-    return series.rolling(lookback, min_periods=max(12, int(lookback * 0.3))).quantile(q)
-
-
-def compute_thresholds(
-    price: pd.Series,
-    mode: str,
-    lookback_months: int = 120,
-    low_pct: float = 0.2,
-    high_pct: float = 0.8,
-    boll_win: int = 60,
-    boll_k: float = 1.5,
-    fixed_buy: float | None = None,
-    fixed_sell: float | None = None,
-) -> pd.DataFrame:
-    """計算買賣門檻"""
-    out = pd.DataFrame(index=price.index)
-    if mode == "分位數(滾動)":
-        out["buy_thr"] = rolling_percentile(price, lookback_months, low_pct)
-        out["sell_thr"] = rolling_percentile(price, lookback_months, high_pct)
-    elif mode == "Bollinger(月線)":
-        ma = price.rolling(boll_win, min_periods=max(12, boll_win // 3)).mean()
-        sd = price.rolling(boll_win, min_periods=max(12, boll_win // 3)).std()
-        out["buy_thr"] = ma - boll_k * sd
-        out["sell_thr"] = ma + boll_k * sd
-    elif mode == "固定門檻":
-        if fixed_buy is None or fixed_sell is None:
-            raise ValueError("固定門檻模式需要提供買入與賣出門檻")
-        out["buy_thr"] = float(fixed_buy)
-        out["sell_thr"] = float(fixed_sell)
-    else:
-        raise ValueError("未知的門檻模式")
-    return out
-
-
-def calc_trade_amounts_vectorized(
-    df: pd.DataFrame,
-    base_amount: float,
-    scale_step: float,
-    max_amount: float,
-) -> tuple:
-    """向量化計算買賣金額"""
-    buy_mask = df["signal"] == "BUY"
-    buy_gap = np.maximum(0, df["buy_thr_hys"] - df["Close"]).fillna(0)
-    scale_step_safe = max(scale_step, 0.01)
-    buy_factor = 1 + (buy_gap / scale_step_safe).fillna(0).astype(int)
-    buy_amt = np.where(
-        buy_mask,
-        np.minimum(base_amount * np.maximum(1, buy_factor), max_amount),
-        0,
-    )
-
-    sell_mask = df["signal"] == "SELL"
-    sell_gap = np.maximum(0, df["Close"] - df["sell_thr_hys"]).fillna(0)
-    sell_factor = 1 + (sell_gap / scale_step_safe).fillna(0).astype(int)
-    sell_amt = np.where(
-        sell_mask,
-        np.minimum(base_amount * np.maximum(1, sell_factor), max_amount),
-        0,
-    )
-    return buy_amt, sell_amt
-
-
-# ── 回測引擎 ─────────────────────────────────────────────
-
-
-def backtest_monthly(
-    df: pd.DataFrame,
-    hysteresis: float = 0.3,
-    cooldown_months: int = 2,
-    trade_cost_bps: int = 10,
-    base_buy_amount: float = 1000.0,
-    scale_step: float = 0.5,
-    max_monthly_amount: float = 5000.0,
-) -> pd.DataFrame:
-    """月頻回測"""
-    if hysteresis < 0:
-        raise ValueError("遲滯不可為負")
-    if cooldown_months < 0:
-        raise ValueError("冷卻期不可為負")
-    if not 0 <= trade_cost_bps <= 1000:
-        raise ValueError("交易成本需在合理範圍")
-
-    trade_cost = trade_cost_bps / 10000.0
-    df = df.copy()
-
-    df["buy_thr_hys"] = (df["buy_thr"] - hysteresis).ffill()
-    df["sell_thr_hys"] = (df["sell_thr"] + hysteresis).ffill()
-
-    # 向量化信號產生
-    close = df["Close"].values
-    buy_h = df["buy_thr_hys"].values
-    sell_h = df["sell_thr_hys"].values
-
-    conditions = [
-        np.isnan(close) | np.isnan(buy_h) | np.isnan(sell_h),
-        close <= buy_h,
-        close >= sell_h,
-    ]
-    choices = ["HOLD", "BUY", "SELL"]
-    raw_signals = np.select(conditions, choices, default="HOLD")
-
-    # 套用冷卻期（需循序處理）
-    sig = []
-    last_trade_i = -(10**9)
-    for i, s in enumerate(raw_signals):
-        if s != "HOLD" and (i - last_trade_i) < cooldown_months:
-            sig.append("HOLD")
-        else:
-            sig.append(s)
-            if s != "HOLD":
-                last_trade_i = i
-    df["signal"] = sig
-
-    # 向量化計算金額
-    df["buy_amt"], df["sell_amt"] = calc_trade_amounts_vectorized(
-        df, base_buy_amount, scale_step, max_monthly_amount
-    )
-    df["buy_amt"] = df["buy_amt"].fillna(0)
-    df["sell_amt"] = df["sell_amt"].fillna(0)
-
-    # 逐月模擬
-    usd_units = 0.0
-    cash_twd = 0.0
-    units_hist = []
-    cash_hist = []
-    equity_hist = []
-    realized_flow = []
-
-    for _, row in df.iterrows():
-        px = float(row["Close"]) if not pd.isna(row["Close"]) else 0.0
-        if px <= 0:
-            units_hist.append(usd_units)
-            cash_hist.append(cash_twd)
-            equity_hist.append(cash_twd)
-            realized_flow.append(0.0)
-            continue
-
-        action = row["signal"]
-        buy_amt = float(row["buy_amt"]) if not pd.isna(row["buy_amt"]) else 0.0
-        sell_amt = float(row["sell_amt"]) if not pd.isna(row["sell_amt"]) else 0.0
-
-        flow = 0.0
-        if action == "BUY" and buy_amt > 0:
-            twd_spent = buy_amt * (1 + trade_cost)
-            usd_bought = buy_amt / px
-            usd_units += usd_bought
-            cash_twd -= twd_spent
-            flow -= twd_spent
-        elif action == "SELL" and sell_amt > 0:
-            max_sell_twd = usd_units * px
-            sell_amt = min(sell_amt, max_sell_twd)
-            usd_sold = sell_amt / px
-            twd_received = sell_amt * (1 - trade_cost)
-            usd_units -= usd_sold
-            cash_twd += twd_received
-            flow += twd_received
-
-        units_hist.append(usd_units)
-        cash_hist.append(cash_twd)
-        equity_hist.append(cash_twd + usd_units * px)
-        realized_flow.append(flow)
-
-    df["usd_units"] = units_hist
-    df["cash_twd"] = cash_hist
-    df["equity_twd"] = equity_hist
-    df["net_flow_twd"] = realized_flow
-    return df
-
-
-# ── 績效指標 ─────────────────────────────────────────────
-
-
-def calculate_performance_metrics(bt: pd.DataFrame) -> dict:
-    """計算績效指標（含 Sharpe / Sortino）"""
-    metrics: dict = {}
-
-    metrics["total_trades"] = int((bt["signal"] != "HOLD").sum())
-    metrics["buy_trades"] = int((bt["signal"] == "BUY").sum())
-    metrics["sell_trades"] = int((bt["signal"] == "SELL").sum())
-
-    equity = bt["equity_twd"].dropna()
-    if len(equity) > 0:
-        metrics["final_equity"] = equity.iloc[-1]
-        metrics["total_invested"] = bt["net_flow_twd"][bt["net_flow_twd"] < 0].sum()
-        metrics["total_returned"] = bt["net_flow_twd"][bt["net_flow_twd"] > 0].sum()
-
-        # 最大回撤
-        cummax = equity.expanding().max()
-        drawdown = (equity - cummax) / cummax
-        metrics["max_drawdown"] = drawdown.min()
-
-        # 年化報酬
-        years = len(equity) / 12
-        if years > 0 and metrics["total_invested"] < 0:
-            metrics["total_return"] = metrics["final_equity"] / abs(metrics["total_invested"]) - 1
-            metrics["annualized_return"] = (1 + metrics["total_return"]) ** (1 / years) - 1
-        else:
-            metrics["total_return"] = 0
-            metrics["annualized_return"] = 0
-
-        # Sharpe / Sortino（月頻 → 年化）
-        monthly_returns = equity.pct_change().dropna()
-        if len(monthly_returns) > 1:
-            rf_monthly = 0.0
-            excess = monthly_returns - rf_monthly
-            mean_excess = excess.mean()
-            std_all = excess.std()
-            downside = excess[excess < 0]
-            std_down = downside.std() if len(downside) > 0 else np.nan
-
-            metrics["sharpe"] = (mean_excess / std_all * np.sqrt(12)) if std_all > 0 else np.nan
-            metrics["sortino"] = (mean_excess / std_down * np.sqrt(12)) if (pd.notna(std_down) and std_down > 0) else np.nan
-        else:
-            metrics["sharpe"] = np.nan
-            metrics["sortino"] = np.nan
-    else:
-        metrics["final_equity"] = 0
-        metrics["total_invested"] = 0
-        metrics["total_returned"] = 0
-        metrics["max_drawdown"] = 0
-        metrics["total_return"] = 0
-        metrics["annualized_return"] = 0
-        metrics["sharpe"] = np.nan
-        metrics["sortino"] = np.nan
-
-    metrics["min_cash"] = bt["cash_twd"].min()
-    metrics["max_cash"] = bt["cash_twd"].max()
-    return metrics
-
-
-# ── DCA 基準線 ────────────────────────────────────────────
-
-
-def benchmark_dca(bt: pd.DataFrame) -> pd.Series:
-    """
-    計算 DCA（定期定額）基準線。
-    將策略的總投入金額平均分配到每個月。
-    回傳與 bt 同 index 的權益序列。
-    """
-    total_invested = abs(bt["net_flow_twd"][bt["net_flow_twd"] < 0].sum())
-    n_months = len(bt)
-    if n_months == 0 or total_invested == 0:
-        return pd.Series(0, index=bt.index)
-
-    monthly_invest = total_invested / n_months
-    units = 0.0
-    cash = 0.0
-    equity_list = []
-
-    for _, row in bt.iterrows():
-        px = float(row["Close"]) if not pd.isna(row["Close"]) else 0.0
-        if px > 0:
-            bought = monthly_invest / px
-            units += bought
-            cash -= monthly_invest
-        equity_list.append(cash + units * px if px > 0 else cash)
-
-    return pd.Series(equity_list, index=bt.index)
-
-
-# ── 風險評估 ─────────────────────────────────────────────
-
-
-def get_risk_level(params: dict) -> tuple[str, str]:
-    """根據參數評估風險等級"""
-    risk_score = 0
-    if params.get("max_monthly_amount", 0) > 3000:
-        risk_score += 2
-    if params.get("cooldown_months", 0) < 2:
-        risk_score += 1
-    if params.get("hysteresis", 0) < 0.2:
-        risk_score += 1
-    if params.get("mode") == "固定門檻":
-        risk_score += 1
-
-    if risk_score >= 4:
-        return "🔴 高風險", "交易頻繁且金額較大，需要充足資金"
-    elif risk_score >= 2:
-        return "🟡 中風險", "適度交易，建議保留足夠現金緩衝"
-    else:
-        return "🟢 低風險", "保守策略，適合長期持有"
-
-
-# ── 參數敏感度 ────────────────────────────────────────────
-
-
-def run_sensitivity(
-    m: pd.DataFrame,
-    lookback_months: int,
-    hysteresis: float,
-    cooldown_months: int,
-    trade_cost_bps: int,
-    base_buy_amount: float,
-    scale_step: float,
-    max_monthly_amount: float,
-    low_range: list[float],
-    high_range: list[float],
-) -> pd.DataFrame:
-    """
-    對分位數模式的 low_pct / high_pct 跑網格搜索，
-    回傳 DataFrame (index=low_pct, columns=high_pct, values=最終權益)。
-    """
-    results = pd.DataFrame(index=low_range, columns=high_range, dtype=float)
-    for lp in low_range:
-        for hp in high_range:
-            if lp >= hp:
-                results.loc[lp, hp] = np.nan
-                continue
-            try:
-                thr = compute_thresholds(
-                    m["Close"], "分位數(滾動)",
-                    lookback_months=lookback_months,
-                    low_pct=lp, high_pct=hp,
-                )
-                m2 = m.join(thr, how="left", rsuffix="_thr")
-                if "buy_thr" not in m2.columns:
-                    continue
-                bt_tmp = backtest_monthly(
-                    m2,
-                    hysteresis=hysteresis,
-                    cooldown_months=cooldown_months,
-                    trade_cost_bps=trade_cost_bps,
-                    base_buy_amount=base_buy_amount,
-                    scale_step=scale_step,
-                    max_monthly_amount=max_monthly_amount,
-                )
-                eq = bt_tmp["equity_twd"].dropna()
-                results.loc[lp, hp] = eq.iloc[-1] if len(eq) > 0 else np.nan
-            except Exception:
-                results.loc[lp, hp] = np.nan
-    return results
+def _qp(key: str, cast, default):
+    """從 URL query string 讀取參數（分享連結用），失敗回傳預設值"""
+    if key in qp:
+        try:
+            return cast(qp[key])
+        except (ValueError, TypeError):
+            return default
+    return default
 
 
 # ═══════════════════════════════════════════════════════════
@@ -592,12 +202,17 @@ st.sidebar.header("參數設定")
 
 # ── 幣別選擇 ──
 st.sidebar.markdown("**💱 幣別選擇**")
-currency_choice = st.sidebar.selectbox("幣別", list(CURRENCY_PRESETS.keys()), index=0)
+_cur_keys = list(CURRENCY_PRESETS.keys())
+_cur_default = _qp("cur", str, _cur_keys[0])
+currency_choice = st.sidebar.selectbox(
+    "幣別", _cur_keys,
+    index=_cur_keys.index(_cur_default) if _cur_default in _cur_keys else 0,
+)
 cur = CURRENCY_PRESETS[currency_choice]
 
 if currency_choice == "自訂":
-    ticker = st.sidebar.text_input("匯率代碼 (yfinance)", value="TWD=X", help="例：TWD=X, EURUSD=X")
-    currency_label = st.sidebar.text_input("Y 軸標籤", value="TWD / 1 USD")
+    ticker = st.sidebar.text_input("匯率代碼 (yfinance)", value=_qp("ticker", str, "TWD=X"), help="例：TWD=X, EURUSD=X")
+    currency_label = st.sidebar.text_input("Y 軸標籤", value=_qp("label", str, "TWD / 1 USD"))
 else:
     ticker = cur["ticker"]
     currency_label = cur["label"]
@@ -612,22 +227,42 @@ with st.sidebar.expander("📋 快速配置", expanded=True):
     if preset_choice != "自訂":
         st.info(f"已套用 {preset_choice} 配置，可在下方微調")
 
-preset = PRESETS.get(preset_choice, {})
+# URL 分享參數覆蓋預設方案（分享連結固定用「自訂」方案 + 明碼參數）
+_QP_NUM_KEYS: dict[str, type] = {
+    "lookback_years": int, "low_pct": float, "high_pct": float,
+    "boll_win": int, "boll_k": float, "fixed_buy": float, "fixed_sell": float,
+    "hysteresis_pct": float, "cooldown_months": int,
+    "spread_bps": int, "fee_bps": int,
+    "base_buy_amount": int, "scale_step_pct": float, "max_monthly_amount": int,
+    "local_rate_pct": float, "fx_rate_pct": float,
+}
+_qp_over: dict = {}
+for _k, _cast in _QP_NUM_KEYS.items():
+    if _k in qp:
+        try:
+            _qp_over[_k] = _cast(float(qp[_k]))
+        except (ValueError, TypeError):
+            pass
+
+preset = {**PRESETS.get(preset_choice, {}), **_qp_over}
 
 # ── 資料設定 ──
 st.sidebar.markdown("---")
 st.sidebar.markdown("**📊 資料與頻率**")
-start_date = st.sidebar.date_input("起始日期", value=date(2010, 1, 1), format="YYYY-MM-DD")
-agg_method = st.sidebar.selectbox("月資料種類", options=["月收盤(last)", "月平均(mean)"], index=0)
+start_date = st.sidebar.date_input(
+    "起始日期", value=_qp("start", date.fromisoformat, date(2010, 1, 1)), format="YYYY-MM-DD"
+)
+_agg_index = 1 if _qp("agg", str, "last") == "mean" else 0
+agg_method = st.sidebar.selectbox("月資料種類", options=["月收盤(last)", "月平均(mean)"], index=_agg_index)
 use_mean = agg_method.endswith("mean)")
 
 # ── 策略模式 ──
 st.sidebar.markdown("---")
-mode = st.sidebar.selectbox(
-    "買賣帶模式",
-    ["分位數(滾動)", "Bollinger(月線)", "固定門檻"],
-    index=["分位數(滾動)", "Bollinger(月線)", "固定門檻"].index(preset.get("mode", "分位數(滾動)")),
-)
+_modes = ["分位數(滾動)", "Bollinger(月線)", "固定門檻"]
+_mode_default = qp.get("mode", preset.get("mode", "分位數(滾動)"))
+if _mode_default not in _modes:
+    _mode_default = "分位數(滾動)"
+mode = st.sidebar.selectbox("買賣帶模式", _modes, index=_modes.index(_mode_default))
 
 if mode == "分位數(滾動)":
     lookback_years = st.sidebar.slider(
@@ -652,13 +287,13 @@ elif mode == "Bollinger(月線)":
 else:  # 固定門檻
     fixed_buy = st.sidebar.number_input(
         "固定買入門檻 (≤此價買)",
-        value=fixed_buy_default,
+        value=float(preset.get("fixed_buy", fixed_buy_default)),
         step=0.1,
         format="%.2f",
     )
     fixed_sell = st.sidebar.number_input(
         "固定賣出門檻 (≥此價賣)",
-        value=fixed_sell_default,
+        value=float(preset.get("fixed_sell", fixed_sell_default)),
         step=0.1,
         format="%.2f",
     )
@@ -669,9 +304,9 @@ else:  # 固定門檻
 # ── 交易規則 ──
 st.sidebar.markdown("---")
 st.sidebar.markdown("**⚙️ 交易規則**")
-hysteresis = st.sidebar.number_input(
-    "遲滯 (避免來回踩線)",
-    value=preset.get("hysteresis", 0.3),
+hysteresis_pct = st.sidebar.number_input(
+    "遲滯 % (避免來回踩線)",
+    value=float(preset.get("hysteresis_pct", 1.0)),
     step=0.1,
     format="%.1f",
     min_value=0.0,
@@ -679,7 +314,26 @@ hysteresis = st.sidebar.number_input(
 cooldown_months = st.sidebar.slider(
     "交易冷卻期(月)", 1, 6, preset.get("cooldown_months", 2)
 )
-trade_cost_bps = st.sidebar.slider("單次交易成本 (bps)", 0, 50, 10)
+spread_bps = st.sidebar.slider("買賣點差 (bps)", 0, 100, preset.get("spread_bps", 20))
+fee_bps = st.sidebar.slider("單邊手續費 (bps)", 0, 50, preset.get("fee_bps", 0))
+trade_cost_bps = fee_bps + spread_bps / 2  # 單邊有效成本
+st.sidebar.caption(f"單邊有效成本 ≈ {trade_cost_bps:.0f} bps（手續費 + 點差÷2）")
+
+# ── 利差 ──
+st.sidebar.markdown("---")
+st.sidebar.markdown("**🏦 利差 (Carry)**")
+local_rate_pct = st.sidebar.number_input(
+    "本幣現金年利率 %",
+    value=float(preset.get("local_rate_pct", 0.0)),
+    step=0.25, format="%.2f", min_value=-10.0, max_value=50.0,
+    help="帳戶中本幣現金（賣出所得）的年利率，每月複利",
+)
+fx_rate_pct = st.sidebar.number_input(
+    "外幣存款年利率 %",
+    value=float(preset.get("fx_rate_pct", 0.0)),
+    step=0.25, format="%.2f", min_value=-10.0, max_value=50.0,
+    help="持有外幣部位的存款年利率，利息滾入單位數",
+)
 
 # ── 金額設定 ──
 st.sidebar.markdown("---")
@@ -690,9 +344,9 @@ base_buy_amount = st.sidebar.number_input(
     step=100,
     min_value=100,
 )
-scale_step = st.sidebar.number_input(
-    "分級步距 (每超過門檻多少元加1倍)",
-    value=0.5,
+scale_step_pct = st.sidebar.number_input(
+    "分級步距 % (每偏離門檻多少%加1倍)",
+    value=float(preset.get("scale_step_pct", 1.5)),
     step=0.1,
     format="%.1f",
     min_value=0.1,
@@ -709,45 +363,85 @@ params_dict = {
     "mode": mode,
     "max_monthly_amount": max_monthly_amount,
     "cooldown_months": cooldown_months,
-    "hysteresis": hysteresis,
+    "hysteresis_pct": hysteresis_pct,
 }
-risk_level, risk_desc = get_risk_level(params_dict)
+risk_level, risk_desc = core.get_risk_level(params_dict)
 st.sidebar.markdown("---")
 st.sidebar.markdown(f"**風險等級**: {risk_level}")
 st.sidebar.caption(risk_desc)
+
+# ── 分享連結 ──
+st.sidebar.markdown("---")
+if st.sidebar.button("🔗 產生分享連結"):
+    _share: dict[str, str] = {
+        "cur": currency_choice,
+        "start": str(start_date),
+        "agg": "mean" if use_mean else "last",
+        "mode": mode,
+        "hysteresis_pct": f"{hysteresis_pct:g}",
+        "cooldown_months": str(cooldown_months),
+        "spread_bps": str(spread_bps),
+        "fee_bps": str(fee_bps),
+        "base_buy_amount": str(base_buy_amount),
+        "scale_step_pct": f"{scale_step_pct:g}",
+        "max_monthly_amount": str(max_monthly_amount),
+        "local_rate_pct": f"{local_rate_pct:g}",
+        "fx_rate_pct": f"{fx_rate_pct:g}",
+    }
+    if currency_choice == "自訂":
+        _share["ticker"] = ticker
+        _share["label"] = currency_label
+    if mode == "分位數(滾動)":
+        _share |= {"lookback_years": str(lookback_years), "low_pct": f"{low_pct:g}", "high_pct": f"{high_pct:g}"}
+    elif mode == "Bollinger(月線)":
+        _share |= {"boll_win": str(boll_win), "boll_k": f"{boll_k:g}"}
+    else:
+        _share |= {"fixed_buy": f"{fixed_buy:g}", "fixed_sell": f"{fixed_sell:g}"}
+    st.query_params.clear()
+    st.query_params.update(_share)
+    st.sidebar.success("參數已寫入網址列，複製瀏覽器網址即可分享")
+st.sidebar.caption("提示：網址帶參數時會覆蓋預設值；清除網址參數可回復預設")
 
 # ═══════════════════════════════════════════════════════════
 # LOAD & PREP DATA
 # ═══════════════════════════════════════════════════════════
 
 with st.spinner("📥 下載資料中..."):
-    df_daily = load_price(ticker, str(start_date))
+    df_daily = load_price_cached(ticker, str(start_date))
 
 if df_daily.empty:
     st.error("❌ 下載不到資料，請檢查代碼或日期。")
     st.stop()
 
-missing_pct = df_daily.isnull().sum().sum() / (len(df_daily) * len(df_daily.columns))
-if missing_pct > 0.3:
-    st.warning(f"⚠️ 資料缺失 {missing_pct:.1%}，結果可能不可靠")
+m = core.to_monthly(df_daily, method="mean" if use_mean else "last")
 
-m = to_monthly(df_daily, method="mean" if use_mean else "last")
+if m.empty:
+    st.error("❌ 月資料為空，請調整起始日期。")
+    st.stop()
+
+# 檢查月資料連續性（缺月）
+expected_months = (
+    (m.index[-1].year - m.index[0].year) * 12
+    + (m.index[-1].month - m.index[0].month) + 1
+)
+if len(m) < expected_months * 0.95:
+    st.warning(f"⚠️ 月資料有缺漏（{len(m)}/{expected_months} 個月），結果可能不可靠")
 
 # 計算門檻
 try:
     if mode == "分位數(滾動)":
-        thr = compute_thresholds(
+        thr = core.compute_thresholds(
             m["Close"], mode,
             lookback_months=lookback_years * 12,
             low_pct=low_pct, high_pct=high_pct,
         )
     elif mode == "Bollinger(月線)":
-        thr = compute_thresholds(
+        thr = core.compute_thresholds(
             m["Close"], mode,
             boll_win=boll_win, boll_k=boll_k,
         )
     else:
-        thr = compute_thresholds(
+        thr = core.compute_thresholds(
             m["Close"], mode,
             fixed_buy=fixed_buy, fixed_sell=fixed_sell,
         )
@@ -759,24 +453,26 @@ m2 = m.join(thr, how="left")
 
 # 回測
 try:
-    bt = backtest_monthly(
+    bt = core.backtest_monthly(
         m2,
-        hysteresis=hysteresis,
+        hysteresis_pct=hysteresis_pct,
         cooldown_months=cooldown_months,
         trade_cost_bps=trade_cost_bps,
         base_buy_amount=base_buy_amount,
-        scale_step=scale_step,
+        scale_step_pct=scale_step_pct,
         max_monthly_amount=max_monthly_amount,
+        local_rate_pct=local_rate_pct,
+        fx_rate_pct=fx_rate_pct,
     )
 except Exception as e:
     st.error(f"❌ 回測時發生錯誤: {e}")
     st.stop()
 
 # 績效指標
-perf = calculate_performance_metrics(bt)
+perf = core.calculate_performance_metrics(bt)
 
-# DCA 基準線
-dca_equity = benchmark_dca(bt)
+# DCA 基準線（同樣計外幣利息，公平對比）
+dca_equity = core.benchmark_dca(bt, fx_rate_pct=fx_rate_pct)
 
 # 幣別標題
 pair_name = currency_choice.split(" (")[0] if currency_choice != "自訂" else ticker
@@ -791,10 +487,11 @@ st.caption(
     f"資料更新: {_NOW.strftime('%Y-%m-%d %H:%M')}"
 )
 
-if perf["min_cash"] < 0:
-    st.warning(
-        f"⚠️ **資金需求提醒**: 模擬期間最低現金為 **{perf['min_cash']:,.0f}**（負值），"
-        f"實際操作需準備至少 **{abs(perf['min_cash']) * 1.2:,.0f}** 資金（含 20% 緩衝）"
+if perf["total_invested"] > 0:
+    st.info(
+        f"💰 **資金需求**: 模擬期間累計外部投入 **{perf['total_invested']:,.0f}**"
+        f"（單月最高 **{perf['max_monthly_contribution']:,.0f}**），"
+        f"實際操作建議準備約 **{perf['total_invested'] * 1.2:,.0f}**（含 20% 緩衝）"
     )
 
 # ═══════════════════════════════════════════════════════════
@@ -807,6 +504,14 @@ if bt_valid.empty:
     st.stop()
 
 latest = bt_valid.iloc[-1]
+
+# 最後一根月線若為當月，資料尚未完整（僅含到最近交易日）
+_last_bar = bt_valid.index[-1]
+if (_last_bar.year, _last_bar.month) == (_NOW.year, _NOW.month) and _NOW.day < _last_bar.day:
+    st.warning(
+        "⚠️ 本月尚未結束，最後一根月線僅含到最近交易日的資料，"
+        "月底前訊號與建議金額仍可能改變。"
+    )
 
 if latest["signal"] == "BUY":
     advice = "**建議：分批買進** 🟢"
@@ -841,7 +546,7 @@ with col2:
     st.metric(
         "💱 月收盤/均價",
         f"{latest['Close']:.2f}",
-        delta=f"{latest['Close'] - bt['Close'].iloc[-2]:.2f}" if len(bt) > 1 else None,
+        delta=f"{latest['Close'] - bt_valid['Close'].iloc[-2]:.2f}" if len(bt_valid) > 1 else None,
     )
     st.metric("💵 持有單位", f"{latest['usd_units']:.2f}")
 
@@ -867,7 +572,7 @@ with col2:
     st.metric("最終權益", f"{perf['final_equity']:,.0f}")
 
 with col3:
-    if perf["total_invested"] < 0:
+    if perf["total_invested"] > 0:
         st.metric("總報酬率", f"{perf['total_return'] * 100:.1f}%")
     else:
         st.metric("總報酬率", "N/A")
@@ -894,19 +599,21 @@ with col7:
         st.metric("Sortino", "N/A")
 
 st.caption(
-    f"累計投入: {abs(perf['total_invested']):,.0f} | "
-    f"累計賣出: {perf['total_returned']:,.0f}"
+    f"累計外部投入: {perf['total_invested']:,.0f} | "
+    f"累計買入成本: {perf['total_buy_cost']:,.0f} | "
+    f"累計賣出所得: {perf['total_sell_proceeds']:,.0f}"
 )
 
 # ── DCA 對比 ──
 dca_final = dca_equity.iloc[-1] if len(dca_equity) > 0 else 0
 strategy_final = perf["final_equity"]
-if dca_final != 0:
-    dca_diff_pct = (strategy_final / dca_final - 1) * 100 if dca_final != 0 else 0
+if dca_final > 0:
+    dca_diff_pct = (strategy_final / dca_final - 1) * 100
     st.info(
         f"📊 **DCA 對比** — 策略最終權益: **{strategy_final:,.0f}** vs "
         f"DCA 最終權益: **{dca_final:,.0f}** "
         f"({'勝出' if dca_diff_pct > 0 else '落後'} {abs(dca_diff_pct):.1f}%)"
+        f"｜DCA 以策略總投入均分至每月（含前視），僅供事後對照"
     )
 
 st.markdown("---")
@@ -964,7 +671,7 @@ fig1.update_layout(
     height=520,
     hovermode="x unified",
 )
-st.plotly_chart(fig1, use_container_width=True)
+st.plotly_chart(fig1, width="stretch")
 
 # ═══════════════════════════════════════════════════════════
 # CHART 2: Equity curve + DCA
@@ -989,7 +696,7 @@ fig2.update_layout(
     height=420,
     hovermode="x unified",
 )
-st.plotly_chart(fig2, use_container_width=True)
+st.plotly_chart(fig2, width="stretch")
 
 # ═══════════════════════════════════════════════════════════
 # CHART 3: Units held
@@ -1009,7 +716,7 @@ fig3.update_layout(
     height=320,
     hovermode="x unified",
 )
-st.plotly_chart(fig3, use_container_width=True)
+st.plotly_chart(fig3, width="stretch")
 
 # ═══════════════════════════════════════════════════════════
 # 參數敏感度分析
@@ -1017,7 +724,7 @@ st.plotly_chart(fig3, use_container_width=True)
 
 if mode == "分位數(滾動)":
     with st.expander("🔬 參數敏感度分析（分位數模式）"):
-        st.caption("對買入 / 賣出分位數做網格搜索，觀察最終權益變化")
+        st.caption("對買入 / 賣出分位數做網格搜索，觀察總報酬率變化（各組合投入不同，故比報酬率）")
 
         col_a, col_b = st.columns(2)
         with col_a:
@@ -1032,11 +739,13 @@ if mode == "分位數(滾動)":
             high_range = [round(x, 2) for x in np.arange(sens_high_min, sens_high_max + 0.01, 0.05)]
 
             with st.spinner("🔄 計算中，請稍候..."):
-                results = run_sensitivity(
+                results = core.run_sensitivity(
                     m, lookback_years * 12,
-                    hysteresis, cooldown_months, trade_cost_bps,
-                    base_buy_amount, scale_step, max_monthly_amount,
+                    hysteresis_pct, cooldown_months, trade_cost_bps,
+                    base_buy_amount, scale_step_pct, max_monthly_amount,
                     low_range, high_range,
+                    local_rate_pct=local_rate_pct,
+                    fx_rate_pct=fx_rate_pct,
                 )
 
             fig_heat = go.Figure(data=go.Heatmap(
@@ -1044,16 +753,76 @@ if mode == "分位數(滾動)":
                 x=[str(c) for c in results.columns],
                 y=[str(i) for i in results.index],
                 colorscale="RdYlGn",
-                colorbar=dict(title="最終權益"),
+                colorbar=dict(title="總報酬率 (%)"),
                 hoverongaps=False,
             ))
             fig_heat.update_layout(
-                title="參數敏感度 — 最終權益",
+                title="參數敏感度 — 總報酬率 (%)",
                 xaxis_title="賣出分位數 (high_pct)",
                 yaxis_title="買入分位數 (low_pct)",
                 height=500,
             )
-            st.plotly_chart(fig_heat, use_container_width=True)
+            st.plotly_chart(fig_heat, width="stretch")
+
+# ═══════════════════════════════════════════════════════════
+# 樣本外驗證（Walk-Forward）
+# ═══════════════════════════════════════════════════════════
+
+if mode == "分位數(滾動)":
+    with st.expander("🧪 樣本外驗證（Walk-Forward）"):
+        st.caption("訓練段挑最佳參數 → 測試段驗證，並與目前參數對照，評估過擬合風險")
+
+        train_frac = st.slider("訓練段比例", 0.5, 0.9, 0.7, step=0.05)
+
+        if st.button("開始驗證"):
+            wf_low_range = [round(x, 2) for x in np.arange(0.10, 0.41, 0.05)]
+            wf_high_range = [round(x, 2) for x in np.arange(0.60, 0.91, 0.05)]
+            try:
+                with st.spinner("🔄 計算中，請稍候..."):
+                    wf = core.walk_forward_validate(
+                        m, lookback_years * 12,
+                        wf_low_range, wf_high_range,
+                        low_pct, high_pct, train_frac,
+                        hysteresis_pct=hysteresis_pct,
+                        cooldown_months=cooldown_months,
+                        trade_cost_bps=trade_cost_bps,
+                        base_buy_amount=base_buy_amount,
+                        scale_step_pct=scale_step_pct,
+                        max_monthly_amount=max_monthly_amount,
+                        local_rate_pct=local_rate_pct,
+                        fx_rate_pct=fx_rate_pct,
+                    )
+            except ValueError as e:
+                st.error(f"❌ {e}")
+            else:
+                st.markdown(
+                    f"**分段點**: {wf['split_date']:%Y-%m}"
+                    f"（前 {train_frac:.0%} 訓練 / 後 {1 - train_frac:.0%} 測試）"
+                )
+                res_df = pd.DataFrame(
+                    {
+                        "訓練段報酬": [wf["best_train_return"], wf["current_train_return"]],
+                        "測試段報酬": [wf["best_test_return"], wf["current_test_return"]],
+                    },
+                    index=[
+                        f"訓練段最佳 (low={wf['best_low']:.2f}, high={wf['best_high']:.2f})",
+                        f"目前參數 (low={low_pct:.2f}, high={high_pct:.2f})",
+                    ],
+                )
+                st.dataframe(
+                    res_df.map(lambda v: f"{v:.1%}" if pd.notna(v) else "N/A"),
+                    width="stretch",
+                )
+                _btr, _bte = wf["best_train_return"], wf["best_test_return"]
+                if pd.isna(_bte):
+                    st.warning("⚠️ 測試段無有效交易，無法判讀（可嘗試拉長資料期間或降低訓練段比例）")
+                elif _btr > 0 and _bte < _btr * 0.3:
+                    st.warning(
+                        "⚠️ 訓練段最佳參數在測試段大幅退化，網格挑出的參數可能過擬合；"
+                        "建議選擇兩段表現皆穩定的參數，而非照抄訓練段最佳值。"
+                    )
+                else:
+                    st.success("✅ 訓練段最佳參數在測試段仍維持相近表現，穩健性尚可。")
 
 # ═══════════════════════════════════════════════════════════
 # TABLE: Recent 12 months
@@ -1062,11 +831,12 @@ if mode == "分位數(滾動)":
 st.subheader("📅 最近 12 個月交易紀錄")
 cols = [
     "Close", "buy_thr", "sell_thr", "buy_thr_hys", "sell_thr_hys",
-    "signal", "buy_amt", "sell_amt", "usd_units", "cash_twd", "equity_twd",
+    "signal", "buy_amt", "sell_amt", "contribution_twd",
+    "usd_units", "cash_twd", "equity_twd",
 ]
 recent_df = bt[cols].tail(12).round(2)
 recent_df.index = recent_df.index.strftime("%Y-%m")
-st.dataframe(recent_df, use_container_width=True)
+st.dataframe(recent_df, width="stretch")
 
 # ═══════════════════════════════════════════════════════════
 # DOWNLOAD
@@ -1087,21 +857,9 @@ st.download_button(
 # ═══════════════════════════════════════════════════════════
 
 st.markdown("---")
-st.markdown("""
-### 📝 使用說明
-
-**資料來源**：Yahoo Finance (`yfinance`)
-
-**關鍵概念**：
-- **遲滯 (Hysteresis)**：避免價格在門檻附近反覆震盪導致頻繁交易
-- **冷卻期**：每次交易後需等待 N 個月才能再次交易
-- **分級金額**：距離門檻越遠，交易金額越大（最高受單月上限限制）
-- **交易成本**：以基點 (bps) 表示，10 bps = 0.1%
-
-**風險提示**：
-- ⚠️ 此工具僅供研究與教育用途，**非投資建議**
-- ⚠️ 歷史績效不代表未來表現
-- ⚠️ 實際交易需考慮滑價、匯率波動、稅務等因素
-""")
-
-st.caption(f"fx-bands v1.0.0 | {_NOW.strftime('%Y-%m-%d %H:%M:%S')}")
+st.caption("資料來源：Yahoo Finance (yfinance)｜參數與指標詳細說明請見側欄「📖 使用說明」頁")
+st.caption(
+    "⚠️ 本工具僅供研究與教育用途，非投資建議；歷史績效不代表未來表現，"
+    "實際交易需考慮滑價、稅務等因素。"
+)
+st.caption(f"fx-bands v{core.__version__} | {_NOW.strftime('%Y-%m-%d %H:%M:%S')}")
